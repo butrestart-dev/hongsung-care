@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import * as XLSX from "xlsx";
-import { Search, Plus, Users, Calendar, ClipboardList, ChevronLeft, Edit3, Trash2, Save, X, Download, Upload, AlertTriangle, CheckCircle, Clock, Home, FileText, Settings, UserPlus, Phone, MapPin, Heart, Briefcase, Pencil, Database, ArrowRight, Info, ChevronRight, Sparkles, Loader2 } from "lucide-react";
+import { Search, Plus, Users, Calendar, ClipboardList, ChevronLeft, Edit3, Trash2, Save, X, Download, Upload, AlertTriangle, CheckCircle, Clock, Home, FileText, Settings, UserPlus, Phone, MapPin, Heart, Briefcase, Pencil, Database, ArrowRight, Info, ChevronRight, Sparkles, Loader2, Cloud, CloudOff, Wifi } from "lucide-react";
 
 const generateId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 const formatDate = (d) => { if (!d) return ""; const dt = new Date(d); if (isNaN(dt)) return String(d); return `${dt.getFullYear()}.${String(dt.getMonth()+1).padStart(2,"0")}.${String(dt.getDate()).padStart(2,"0")}`; };
@@ -12,25 +12,76 @@ const VISIT_TYPES = ["정기심방", "병문안", "새가족", "상담", "경조
 const MEMBER_ROLES = ["새신자", "등록교인", "집사", "권사", "명예권사", "장로", "은퇴장로", "전도사", "은퇴목사", "기타"];
 const CELL_GROUPS = ["1구역", "2구역", "3구역", "4구역", "5구역", "청년부", "교육부", "미배정"];
 
+// ─── NAS 설정 관리 ───
+const nasConfig = {
+  get() {
+    try {
+      const raw = localStorage.getItem("hc-nas-config");
+      return raw ? JSON.parse(raw) : null;
+    } catch { return null; }
+  },
+  set(config) {
+    try { localStorage.setItem("hc-nas-config", JSON.stringify(config)); } catch {}
+  },
+  clear() {
+    try { localStorage.removeItem("hc-nas-config"); } catch {}
+  }
+};
+
+// ─── 저장소 (localStorage + NAS 동기화) ───
 const store = {
   async load() {
     try {
-      // Claude 아티팩트 환경
+      // NAS 연결 시도
+      const nas = nasConfig.get();
+      if (nas?.url && nas?.pastorId) {
+        try {
+          const res = await Promise.race([
+            fetch(nas.url, {
+              headers: { "X-Access-Key": nas.accessKey || "", "X-Pastor-Id": nas.pastorId }
+            }),
+            new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 5000))
+          ]);
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.members) {
+              localStorage.setItem("hc-v3", JSON.stringify(data));
+              return data;
+            }
+          }
+        } catch {}
+      }
+      // 로컬 폴백
       if (typeof window !== "undefined" && window.storage) {
         const r = await window.storage.get("hc-v3");
         return r ? JSON.parse(r.value) : null;
       }
-      // Vercel/일반 브라우저 환경
       const raw = localStorage.getItem("hc-v3");
       return raw ? JSON.parse(raw) : null;
     } catch { return null; }
   },
   async save(data) {
     try {
+      // 로컬 저장
       if (typeof window !== "undefined" && window.storage) {
         await window.storage.set("hc-v3", JSON.stringify(data));
       }
       localStorage.setItem("hc-v3", JSON.stringify(data));
+      // NAS 동기화
+      const nas = nasConfig.get();
+      if (nas?.url && nas?.pastorId) {
+        try {
+          await fetch(nas.url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Access-Key": nas.accessKey || "",
+              "X-Pastor-Id": nas.pastorId
+            },
+            body: JSON.stringify(data)
+          });
+        } catch {}
+      }
     } catch {}
   }
 };
@@ -68,6 +119,8 @@ export default function App() {
   const [sortBy, setSortBy] = useState("name");
   const [overdueFilter, setOverdueFilter] = useState(90);
   const [importResult, setImportResult] = useState(null);
+  const [nasSettings, setNasSettings] = useState(() => nasConfig.get() || { url: "", pastorId: "", accessKey: "hongsung2026" });
+  const [nasStatus, setNasStatus] = useState("unknown"); // unknown, connected, disconnected
   const [aiMode, setAiMode] = useState(false);
   const [aiQuery, setAiQuery] = useState("");
   const [aiResults, setAiResults] = useState(null);
@@ -287,6 +340,77 @@ export default function App() {
   };
 
   // ─── CSV Export ───
+  // ─── NAS 연결 ───
+  const testNasConnection = async (url, pastorId, accessKey) => {
+    try {
+      const res = await Promise.race([
+        fetch(url, { headers: { "X-Access-Key": accessKey, "X-Pastor-Id": pastorId || "test" } }),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 5000))
+      ]);
+      return res.ok;
+    } catch { return false; }
+  };
+
+  const saveNasConfig = async () => {
+    if (!nasSettings.url || !nasSettings.pastorId) {
+      showToast("NAS 주소와 목회자 ID를 입력해주세요", "error");
+      return;
+    }
+    setNasStatus("testing");
+    const ok = await testNasConnection(nasSettings.url, nasSettings.pastorId, nasSettings.accessKey);
+    if (ok) {
+      nasConfig.set(nasSettings);
+      setNasStatus("connected");
+      showToast("NAS 연결 성공! PC↔핸드폰 동기화가 활성화됩니다");
+      // 현재 데이터를 NAS에 즉시 동기화
+      if (data.members.length > 0) {
+        try {
+          await fetch(nasSettings.url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Access-Key": nasSettings.accessKey, "X-Pastor-Id": nasSettings.pastorId },
+            body: JSON.stringify(data)
+          });
+          showToast("현재 데이터가 NAS에 동기화되었습니다");
+        } catch {}
+      }
+    } else {
+      setNasStatus("disconnected");
+      showToast("NAS 연결 실패. 주소를 확인해주세요", "error");
+    }
+  };
+
+  const disconnectNas = () => {
+    nasConfig.clear();
+    setNasSettings({ url: "", pastorId: "", accessKey: "hongsung2026" });
+    setNasStatus("unknown");
+    showToast("NAS 연결이 해제되었습니다", "warn");
+  };
+
+  const syncFromNas = async () => {
+    const nas = nasConfig.get();
+    if (!nas?.url) return;
+    try {
+      const res = await fetch(nas.url, { headers: { "X-Access-Key": nas.accessKey, "X-Pastor-Id": nas.pastorId } });
+      if (res.ok) {
+        const nasData = await res.json();
+        if (nasData?.members?.length > 0) {
+          setData(nasData);
+          showToast(`NAS에서 데이터를 가져왔습니다 (성도 ${nasData.members.length}명)`);
+        } else {
+          showToast("NAS에 저장된 데이터가 없습니다", "warn");
+        }
+      }
+    } catch { showToast("NAS 동기화 실패", "error"); }
+  };
+
+  // 시작 시 NAS 상태 확인
+  useEffect(() => {
+    const nas = nasConfig.get();
+    if (nas?.url) {
+      testNasConnection(nas.url, nas.pastorId, nas.accessKey).then(ok => setNasStatus(ok ? "connected" : "disconnected"));
+    }
+  }, []);
+
   const exportMembersCSV = () => {
     const h = ["이름","연락처","주소","생년월일","직분","소속","등록일","직장","배우자","성별","상태","메모","디모데ID"].map(escapeCSV).join(",");
     const rows = data.members.map(m => [m.name,m.phone,m.address,m.birth,m.role,m.group,m.joinDate,m.workplace,m.spouse,m.gender,m.status,m.notes,m.dimodeId].map(escapeCSV).join(","));
@@ -925,6 +1049,60 @@ export default function App() {
   const SettingsView = () => (
     <div>
       <h2 style={{ fontSize: 20, fontWeight: 800, margin: "0 0 20px" }}>설정</h2>
+
+      {/* NAS 연동 */}
+      <div style={{ ...S.card, border: `2px solid ${nasStatus === "connected" ? T.success : T.border}`, background: nasStatus === "connected" ? T.successLight : "#fff" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+          <h3 style={{ fontSize: 16, fontWeight: 800, margin: 0, display: "flex", alignItems: "center", gap: 8, color: nasStatus === "connected" ? T.success : T.text }}>
+            {nasStatus === "connected" ? <Cloud size={18}/> : <CloudOff size={18}/>}
+            NAS 연동 (PC↔핸드폰 동기화)
+          </h3>
+          {nasStatus === "connected" && <span style={{ fontSize: 12, padding: "3px 10px", borderRadius: 99, background: T.success, color: "#fff", fontWeight: 700 }}>연결됨</span>}
+          {nasStatus === "disconnected" && <span style={{ fontSize: 12, padding: "3px 10px", borderRadius: 99, background: T.danger, color: "#fff", fontWeight: 700 }}>연결 실패</span>}
+          {nasStatus === "testing" && <span style={{ fontSize: 12, padding: "3px 10px", borderRadius: 99, background: T.accent, color: "#fff", fontWeight: 700 }}>테스트 중...</span>}
+        </div>
+
+        {nasStatus === "connected" ? (
+          <div>
+            <div style={{ background: "#fff", borderRadius: 10, padding: 14, marginBottom: 10 }}>
+              <div style={{ fontSize: 13, color: T.textSub, lineHeight: 1.8 }}>
+                NAS 주소: <strong style={{ color: T.text }}>{nasSettings.url}</strong><br/>
+                목회자 ID: <strong style={{ color: T.text }}>{nasSettings.pastorId}</strong>
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button onClick={syncFromNas} style={{ ...S.btn, background: T.primaryLight, color: T.primaryDark }}><Cloud size={14}/>NAS에서 불러오기</button>
+              <button onClick={() => store.save(data).then(() => showToast("NAS에 동기화 완료"))} style={{ ...S.btn, background: T.primaryLight, color: T.primaryDark }}><Upload size={14}/>NAS에 저장</button>
+              <button onClick={disconnectNas} style={{ ...S.btn, background: T.borderLight, color: T.textSub }}><CloudOff size={14}/>연결 해제</button>
+            </div>
+          </div>
+        ) : (
+          <div>
+            <p style={{ fontSize: 13, color: T.textSub, margin: "0 0 14px" }}>Synology NAS에 연결하면 PC와 핸드폰에서 같은 데이터를 사용할 수 있습니다.</p>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div>
+                <label style={S.label}>NAS API 주소 *</label>
+                <input style={S.input} value={nasSettings.url} onChange={e => setNasSettings(p => ({ ...p, url: e.target.value }))} placeholder="https://your-nas.synology.me/care/api.php"/>
+                <div style={{ fontSize: 11, color: T.textMuted, marginTop: 3 }}>예: https://홍성교회.synology.me/care/api.php</div>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <div>
+                  <label style={S.label}>목회자 ID *</label>
+                  <input style={S.input} value={nasSettings.pastorId} onChange={e => setNasSettings(p => ({ ...p, pastorId: e.target.value }))} placeholder="예: 정승찬"/>
+                  <div style={{ fontSize: 11, color: T.textMuted, marginTop: 3 }}>각 목회자별 고유 이름</div>
+                </div>
+                <div>
+                  <label style={S.label}>접속 키</label>
+                  <input style={S.input} value={nasSettings.accessKey} onChange={e => setNasSettings(p => ({ ...p, accessKey: e.target.value }))} placeholder="hongsung2026"/>
+                </div>
+              </div>
+              <button onClick={saveNasConfig} disabled={nasStatus === "testing"} style={{ ...S.btn, background: T.primary, color: "#fff", padding: "10px 20px", justifyContent: "center", opacity: nasStatus === "testing" ? 0.6 : 1 }}>
+                {nasStatus === "testing" ? <><Wifi size={14}/>연결 테스트 중...</> : <><Cloud size={14}/>NAS 연결하기</>}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* 디모데 가져오기 */}
       <div style={{ ...S.card, border: `2px solid ${T.primary}`, background: T.primaryLight }}>
